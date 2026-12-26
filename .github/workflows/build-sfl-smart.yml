@@ -1,0 +1,152 @@
+name: Build Smart-compatible SFL (Debian AMD64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-sfl-smart-amd64
+  cancel-in-progress: true
+
+jobs:
+  sfl:
+    name: SFL Debian AMD64
+    runs-on: ubuntu-26.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout pinned Smart source
+        uses: actions/checkout@v5
+        with:
+          ref: d4d663b0ea12c1be83c89fbbf4fef26303f5d094
+          fetch-depth: 1
+
+      - name: Checkout matching SFL client source
+        uses: actions/checkout@v5
+        with:
+          repository: MiChongs/sing-box-for-desktop
+          ref: ab47422ab872f6fd0845917fe2eabb4357b354ee
+          path: clients/desktop
+          submodules: recursive
+
+      - name: Set matching Smart version tag
+        run: git tag -f v1.15.0-beta.4-xiaobaf14g.3
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: 1.27.5
+          cache: false
+
+      - name: Verify source and toolchain versions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "d4d663b0ea12c1be83c89fbbf4fef26303f5d094"
+          test "$(go env GOVERSION)" = "go1.27.5"
+          echo "Smart source: $(git rev-parse HEAD)"
+          echo "Go: $(go env GOVERSION)"
+          cat clients/desktop/package.json | grep -E '"(node|packageManager)"'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: clients/desktop/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: clients/desktop/package.json
+          cache: pnpm
+          cache-dependency-path: |
+            clients/desktop/pnpm-lock.yaml
+            clients/desktop/dashboard/pnpm-lock.yaml
+
+      - name: Pin SFL app metadata to Smart version
+        run: |
+          set -euo pipefail
+          jq --arg version "1.15.0-beta.4-xiaobaf14g.3" \
+             --arg go "$(go env GOVERSION)" \
+             '.version = $version | .go_version = $go' \
+             clients/desktop/version.json > "$RUNNER_TEMP/version.json"
+          mv "$RUNNER_TEMP/version.json" clients/desktop/version.json
+          cat clients/desktop/version.json
+
+      - name: Clone pinned cronet-go toolchain
+        run: |
+          set -euo pipefail
+          CRONET_GO_VERSION="$(cat .github/CRONET_GO_VERSION)"
+          git init "$HOME/cronet-go"
+          git -C "$HOME/cronet-go" remote add origin https://github.com/MiChongs/cronet-go.git
+          git -C "$HOME/cronet-go" fetch --depth=1 origin "$CRONET_GO_VERSION"
+          git -C "$HOME/cronet-go" checkout FETCH_HEAD
+          git -C "$HOME/cronet-go" submodule update --init --recursive --depth=1
+          echo "cronet-go commit: $(git -C "$HOME/cronet-go" rev-parse HEAD)"
+
+      - name: Regenerate Debian sysroot keyring
+        run: |
+          set -euo pipefail
+          rm -f "$HOME/cronet-go/naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg"
+          cd "$HOME/cronet-go"
+          GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh
+
+      - name: Download Chromium / Cronet toolchain
+        run: |
+          set -euo pipefail
+          cd "$HOME/cronet-go"
+          go run ./cmd/build-naive --target=linux/amd64 download-toolchain
+          go run ./cmd/build-naive --target=linux/amd64 env >> "$GITHUB_ENV"
+
+      - name: Install Linux package tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools
+
+      - name: Install SFL dependencies
+        run: pnpm -C clients/desktop install --frozen-lockfile
+
+      - name: Build SFL Debian AMD64 package
+        env:
+          CGO_ENABLED: "0"
+        run: pnpm -C clients/desktop package:linux -- deb x64
+
+      - name: Inspect package and generate checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(clients/desktop/release/SFL-*.deb)
+          if (( ${#packages[@]} != 1 )); then
+            echo "::error::Expected exactly one SFL .deb, found ${#packages[@]}"
+            printf '%s\n' "${packages[@]}"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${packages[0]}" dist/
+          package="dist/$(basename "${packages[0]}")"
+          dpkg-deb --info "$package"
+          echo "--- package fields ---"
+          dpkg-deb --field "$package" Package Version Architecture Depends
+          echo "--- daemon payload ---"
+          dpkg-deb --contents "$package" | grep -E 'resources/daemon/sing-box-daemon$'
+          (cd dist && sha256sum *.deb > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload unsigned self-use package
+        uses: actions/upload-artifact@v5
+        with:
+          name: SFL-1.15.0-beta.4-xiaobaf14g.3-debian-amd64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
